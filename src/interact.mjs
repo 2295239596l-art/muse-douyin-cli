@@ -25,6 +25,40 @@ async function ensureLoggedInOnPage(page, context) {
   }
 }
 
+// 视频页偶发卡在「视频数据加载中」不挂载控件：短等检测 + reload 重试（反重力方案）
+async function waitActionButton(page, selector, label) {
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    if (attempt > 1) {
+      await page.waitForTimeout(1500);
+      await page.reload({ waitUntil: 'domcontentloaded', timeout: 30000 }).catch(() => {});
+    }
+    const attached = await page
+      .locator(selector)
+      .first()
+      .waitFor({ state: 'attached', timeout: 8000 })
+      .then(() => true)
+      .catch(() => false);
+    if (attached) {
+      await page.mouse.move(400, 300).catch(() => {});
+      const btn = page.locator(`${selector}:visible`).first();
+      try {
+        await btn.waitFor({ state: 'visible', timeout: 8000 });
+        return btn;
+      } catch {}
+    }
+    if (attempt === 3) {
+      const stuck = await page
+        .getByText('视频数据加载中')
+        .isVisible()
+        .catch(() => false);
+      throw new CliError(
+        stuck ? 'PAGE_STUCK_LOADING' : 'ELEMENT_NOT_FOUND',
+        stuck ? `视频页卡在加载中，${label}按钮未挂载` : `未在页面上找到${label}按钮`
+      );
+    }
+  }
+}
+
 export async function likeVideo(input, { undo = false, yes = false, ...pageOpts } = {}) {
   const target = parseTarget(input);
   const actionLabel = undo ? 'unlike' : 'like';
@@ -55,12 +89,17 @@ export async function likeVideo(input, { undo = false, yes = false, ...pageOpts 
       };
     }
 
-    const btn = page
-      .locator('[data-e2e="video-player-digg"], [data-e2e="detail-video-digg"]')
-      .first();
-    if (!(await btn.isVisible().catch(() => false))) {
-      throw new CliError('ELEMENT_NOT_FOUND', '未在页面上找到点赞按钮 [data-e2e="video-player-digg"]');
+    if (!page.url().includes(`/video/${awemeId}`)) {
+      await page.goto(`https://www.douyin.com/video/${awemeId}`, {
+        waitUntil: 'domcontentloaded',
+        timeout: 30000,
+      }).catch(() => {});
     }
+    const btn = await waitActionButton(
+      page,
+      '[data-e2e="video-player-digg"], [data-e2e="detail-video-digg"]',
+      '点赞'
+    );
 
     const apiPromise = page
       .waitForResponse((res) => res.url().includes('/aweme/v1/web/commit/item/digg'), {
@@ -129,20 +168,34 @@ export async function collectVideo(input, { undo = false, yes = false, ...pageOp
       };
     }
 
-    const btn = page
-      .locator('[data-e2e="video-player-collect"], [data-e2e="detail-video-collect"]')
-      .first();
-    if (!(await btn.isVisible().catch(() => false))) {
-      throw new CliError('ELEMENT_NOT_FOUND', '未在页面上找到收藏按钮 [data-e2e="video-player-collect"]');
+    if (!page.url().includes(`/video/${awemeId}`)) {
+      await page.goto(`https://www.douyin.com/video/${awemeId}`, {
+        waitUntil: 'domcontentloaded',
+        timeout: 30000,
+      }).catch(() => {});
     }
-
+    await page.waitForTimeout(3000);
     const apiPromise = page
       .waitForResponse((res) => res.url().includes('/aweme/v1/web/aweme/collect'), {
-        timeout: 10000,
+        timeout: 15000,
       })
       .catch(() => null);
 
-    await btn.click({ timeout: 5000 });
+    // 快捷键 C 收藏（2026-12-21 实测触发 collect 接口），按钮点击兜底
+    await page.keyboard.press('c').catch(() => {});
+    const shortcutRes = await Promise.race([
+      apiPromise,
+      page.waitForTimeout(3000).then(() => null),
+    ]);
+    if (!shortcutRes) {
+      const btn = await waitActionButton(
+        page,
+        '[data-e2e="video-player-collect"], [data-e2e="detail-video-collect"]',
+        '收藏'
+      );
+      await btn.evaluate((el) => el.scrollIntoView({ block: 'center' })).catch(() => {});
+      await btn.click({ timeout: 5000 });
+    }
     const apiRes = await apiPromise;
     await page.waitForTimeout(600);
     await checkCaptcha(page);

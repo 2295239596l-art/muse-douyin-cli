@@ -584,12 +584,16 @@ export async function getVideoComments(input, { limit = 20, ...pageOpts } = {}) 
 
   return withPage(pageOpts, async (page) => {
     const commentsMap = new Map();
+    let lastHasMore = null;
+    let pagesFetched = 0;
 
     page.on('response', async (res) => {
       const url = res.url();
       if (url.includes('/aweme/v1/web/comment/list')) {
         try {
           const json = await res.json();
+          pagesFetched += 1;
+          if (json?.has_more !== undefined) lastHasMore = Boolean(json.has_more);
           const arr = json?.comments || [];
           for (const c of arr) {
             const norm = normalizeComment(c);
@@ -611,7 +615,31 @@ export async function getVideoComments(input, { limit = 20, ...pageOpts } = {}) 
     }
     await page.waitForTimeout(1800);
 
-    for (let round = 0; round < 5 && commentsMap.size < maxItems; round++) {
+    const maxRounds = Math.max(10, Math.ceil(maxItems / 5) + 5);
+    let noNewRounds = 0;
+    for (let round = 0; round < maxRounds && commentsMap.size < maxItems; round++) {
+      if (lastHasMore === false) break;
+      const beforeSize = commentsMap.size;
+      const beforePages = pagesFetched;
+      // 滚真正可滚动的祖先容器 + 最后一条评论 scrollIntoView + wheel 兜底
+      await page
+        .evaluate(() => {
+          const list = document.querySelector('[data-e2e="comment-list"]');
+          let scroller = document.scrollingElement;
+          let el = list;
+          while (el) {
+            const style = getComputedStyle(el);
+            if (['auto', 'scroll', 'overlay'].includes(style.overflowY) && el.scrollHeight > el.clientHeight + 5) {
+              scroller = el;
+              break;
+            }
+            el = el.parentElement;
+          }
+          if (scroller) scroller.scrollTop = scroller.scrollHeight;
+          const items = document.querySelectorAll('[data-e2e="comment-item"]');
+          items[items.length - 1]?.scrollIntoView({ block: 'end' });
+        })
+        .catch(() => {});
       if (await commentListLoc.isVisible().catch(() => false)) {
         const box = await commentListLoc.boundingBox().catch(() => null);
         if (box) {
@@ -619,8 +647,17 @@ export async function getVideoComments(input, { limit = 20, ...pageOpts } = {}) 
         }
       }
       await page.mouse.wheel(0, 1100);
-      await page.waitForTimeout(1400);
+      await page
+        .waitForResponse((res) => res.url().includes('/aweme/v1/web/comment/list'), { timeout: 3000 })
+        .catch(() => null);
+      await page.waitForTimeout(600);
       await checkCaptcha(page);
+      if (commentsMap.size === beforeSize && pagesFetched === beforePages) {
+        noNewRounds += 1;
+        if (noNewRounds >= 3) break;
+      } else {
+        noNewRounds = 0;
+      }
     }
 
     if (commentsMap.size === 0) {
