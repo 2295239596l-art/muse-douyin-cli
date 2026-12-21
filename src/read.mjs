@@ -196,7 +196,7 @@ export function extractSearchItemsFromPayload(payload) {
 
 const SEARCH_API_RE = /\/aweme\/v[12]\/web\/.*search/i;
 
-export async function searchVideos(keyword, { limit = 10, sort = 'general', ...pageOpts } = {}) {
+export async function searchVideos(keyword, { limit = 10, sort = 'general', __retried = false, ...pageOpts } = {}) {
   if (!keyword || !String(keyword).trim()) {
     throw new CliError('INVALID_ARGUMENT', '搜索关键词不能为空');
   }
@@ -336,6 +336,22 @@ export async function searchVideos(keyword, { limit = 10, sort = 'general', ...p
       };
     }
 
+    if (items.length === 0) {
+      result.explicitEmpty = await page
+        .evaluate(() => /暂时没有找到相关|换个关键词试试|没有找到相关视频/.test(document.body?.innerText || ''))
+        .catch(() => false);
+    }
+
+    return result;
+  }).then(async (result) => {
+    // 偶发 count 0（页面时序）命令内自动重试 1 次，真无结果不重试
+    if (result.count === 0 && !result.explicitEmpty && !__retried) {
+      await new Promise((r) => setTimeout(r, 800 + Math.floor(Math.random() * 500)));
+      const retry = await searchVideos(keyword, { limit, sort, __retried: true, ...pageOpts });
+      retry.retried = true;
+      return retry;
+    }
+    if (__retried) result.retried = true;
     return result;
   });
 }
@@ -368,21 +384,33 @@ export async function extractFromSharePage(page, awemeId, kind = 'note') {
     // 分享页是流式 SSR，_ROUTER_DATA 在文档末尾；走代理时整页要 30 秒以上
     // 才流完，轮询窗口给足 60 秒（2026-12-21 实测 15 秒不够）。
     const deadline = Date.now() + 60000;
+    let routerReadyPolls = 0;
     while (Date.now() < deadline) {
-      const item = await sharePage
+      const probe = await sharePage
         .evaluate((id) => {
           const loader = window._ROUTER_DATA?.loaderData || {};
+          let routerReady = false;
           for (const pageData of Object.values(loader)) {
             const list = pageData?.videoInfoRes?.item_list;
             if (Array.isArray(list)) {
+              routerReady = true;
               const hit = list.find((it) => String(it?.aweme_id) === String(id));
-              if (hit) return hit;
+              if (hit) return { item: hit, routerReady };
             }
           }
-          return null;
+          const text = document.body?.innerText || '';
+          const notFound = /作品不存在|视频不存在|已删除|不可见|页面不存在/.test(text);
+          return { item: null, routerReady, notFound };
         }, awemeId)
         .catch(() => null);
-      if (item) return item;
+      if (probe?.item) return probe.item;
+      if (probe?.notFound) return null;
+      // _ROUTER_DATA 已到但没有目标作品：流式 SSR 可能还没写完，再等几轮就快速失败，
+      // 避免不存在的 ID 在两种分享页各等满 60 秒。
+      if (probe?.routerReady) {
+        routerReadyPolls += 1;
+        if (routerReadyPolls >= 6) return null;
+      }
       await sharePage.waitForTimeout(600);
     }
     return null;
@@ -471,7 +499,8 @@ export async function openAndExtractVideoDetail(page, input) {
         document.querySelector('h1');
       const authorEl =
         document.querySelector('[data-e2e="detail-video-info"] [data-e2e="video-author-name"]') ||
-        document.querySelector('[data-e2e="user-title"]');
+        document.querySelector('[data-e2e="user-title"]') ||
+        document.querySelector('a[href*="/user/"]');
       const videoSources = Array.from(document.querySelectorAll('video source, video'))
         .map((el) => el.getAttribute('src') || el.currentSrc || '')
         .filter((u) => u && !u.startsWith('blob:'));
@@ -483,7 +512,10 @@ export async function openAndExtractVideoDetail(page, input) {
         dom: {
           awemeId: id,
           desc: descEl?.textContent?.trim() || document.title.replace(/\s*-\s*抖音$/, ''),
-          authorNickname: authorEl?.textContent?.trim() || '',
+          authorNickname: (() => {
+            const t = authorEl?.textContent?.trim() || '';
+            return ['我的', '关注', '粉丝', '登录', '首页', '推荐'].includes(t) || t.length > 40 ? '' : t;
+          })(),
           playUrl: videoSources[0] || '',
           diggText: diggEl?.textContent?.trim() || '0',
           collectText: collectEl?.textContent?.trim() || '0',
@@ -500,10 +532,21 @@ export async function openAndExtractVideoDetail(page, input) {
     }
 
     const dom = fallback?.dom || {};
+    if (!dom.desc && !dom.authorNickname && !dom.playUrl) {
+      throw new CliError(
+        'VIDEO_NOT_FOUND',
+        `作品不存在或不可见（detail 接口与分享页均无数据）: ${awemeId}`,
+        { awemeId }
+      );
+    }
+    const missing = [];
+    if (!dom.authorNickname) missing.push('author');
+    if (!dom.playUrl) missing.push('playUrl');
     return {
       awemeId,
       raw: null,
       detail: {
+        ...(missing.length ? { partial: true, missing, source: 'dom' } : {}),
         awemeId,
         desc: dom.desc || '',
         createTime: null,
