@@ -1,0 +1,19 @@
+{
+  "name": "muse-douyin-cli",
+  "version": "0.1.0",
+  "description": "Real-browser Douyin CLI and Skill package for Meta Muse Cloud Computer",
+  "type": "module",
+  "bin": {
+    "douyin": "./bin/douyin.mjs"
+  },
+  "scripts": {
+    "test": "node --test test/cli.test.mjs",
+    "pack:muse": "node scripts/pack.mjs"
+  },
+  "dependencies": {
+    "playwright": "^1.51.0"
+  },
+  "engines": {
+    "node": ">=18.18.0"
+  }
+}
