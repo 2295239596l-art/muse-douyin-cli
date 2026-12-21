@@ -1,6 +1,6 @@
 {
   "name": "muse-douyin-cli",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Real-browser Douyin CLI and Skill package for Meta Muse Cloud Computer",
   "type": "module",
   "bin": {
