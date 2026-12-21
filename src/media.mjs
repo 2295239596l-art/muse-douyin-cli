@@ -23,7 +23,45 @@ function probeVideoDurationSec(videoPath) {
   return 0;
 }
 
-async function fetchStreamWithContext(context, url, destPath) {
+// 图文判定：isImagePost 且有图片即走图文分支。图文的 playUrl 是配乐/幻灯流，不为空，不能用 !playUrl 排除。
+function isImagePostMedia(detail) {
+  return Boolean(detail?.isImagePost && detail.media?.images?.length > 0);
+}
+
+function detectImageExt(body) {
+  if (body.length >= 12 && body.subarray(0, 4).toString('ascii') === 'RIFF' && body.subarray(8, 12).toString('ascii') === 'WEBP') return '.webp';
+  if (body[0] === 0xff && body[1] === 0xd8) return '.jpg';
+  if (body[0] === 0x89 && body[1] === 0x50 && body[2] === 0x4e && body[3] === 0x47) return '.png';
+  if (body.subarray(0, 3).toString('ascii') === 'GIF') return '.gif';
+  return null;
+}
+
+function validateBody(body, expectedType, url) {
+  const minBytes = expectedType === 'video' ? 10240 : 1024;
+  if (!body || body.length < minBytes) {
+    throw new CliError('DOWNLOAD_EMPTY', `下载内容过小 (${body?.length ?? 0} 字节)，疑似空响应`, { url });
+  }
+  if (expectedType === 'image' && !detectImageExt(body)) {
+    throw new CliError('DOWNLOAD_INVALID', '下载内容不是有效图片（魔数校验失败）', { url });
+  }
+  if (expectedType === 'video') {
+    const isFtyp = body.subarray(4, 8).toString('ascii') === 'ftyp';
+    const isFlv = body.subarray(0, 3).toString('ascii') === 'FLV';
+    if (!isFtyp && !isFlv) {
+      throw new CliError('DOWNLOAD_INVALID', '下载内容不是有效视频（魔数校验失败）', { url });
+    }
+  }
+}
+
+function commitFile(destPath, body) {
+  fs.mkdirSync(path.dirname(destPath), { recursive: true });
+  const partPath = `${destPath}.part`;
+  fs.writeFileSync(partPath, body);
+  fs.renameSync(partPath, destPath);
+  return body.length;
+}
+
+async function fetchStreamWithContext(context, url, destPath, { expectedType } = {}) {
   const res = await context.request.get(url, {
     headers: {
       Referer: 'https://www.douyin.com/',
@@ -35,9 +73,77 @@ async function fetchStreamWithContext(context, url, destPath) {
     throw new CliError('DOWNLOAD_HTTP_ERROR', `下载媒体失败 (HTTP ${res.status()})`, { url });
   }
   const body = await res.body();
-  fs.mkdirSync(path.dirname(destPath), { recursive: true });
-  fs.writeFileSync(destPath, body);
-  return body.length;
+  validateBody(body, expectedType, url);
+  return commitFile(destPath, body);
+}
+
+// 图片下载回退（反重力方案）：完整 url_list 轮询（浏览器上下文走代理优先，单条15秒快速失败）
+// -> 直连 -> 换已知可用域名兜底。校验魔数后按真实格式定后缀。
+function buildFallbackHostUrls(url) {
+  const out = [];
+  try {
+    const u = new URL(url);
+    for (const host of ['p3-pc-sign.douyinpic.com', 'p9-pc-sign.douyinpic.com']) {
+      if (host === u.host) continue;
+      const copy = new URL(u.toString());
+      copy.host = host;
+      out.push(copy.toString());
+    }
+  } catch {}
+  return out;
+}
+
+async function downloadImage(context, urlOrList, destBasePath) {
+  const headers = {
+    Referer: 'https://www.iesdouyin.com/',
+    'User-Agent': DESKTOP_UA,
+    Accept: 'image/avif,image/webp,image/*,*/*;q=0.8',
+  };
+  const urls = (Array.isArray(urlOrList) ? urlOrList : [urlOrList]).filter(Boolean);
+  const candidates = [...urls, ...urls.flatMap(buildFallbackHostUrls)];
+  const errors = [];
+  for (const url of candidates) {
+    // 浏览器上下文（走出口代理，实测 p3-pc-sign 域名约1秒通，个别 p*-sign 节点会静默超时）
+    try {
+      const res = await context.request.get(url, { headers, timeout: 15000 });
+      if (!res.ok()) throw new Error(`HTTP ${res.status()}`);
+      const body = await res.body();
+      validateBody(body, 'image', url);
+      const destPath = destBasePath + detectImageExt(body);
+      commitFile(destPath, body);
+      return destPath;
+    } catch (err) {
+      errors.push(`${new URL(url).host}: ${err.message.split('\n')[0]}`);
+    }
+  }
+  // 直连兜底（境外环境通常不通，短超时）
+  for (const url of urls) {
+    try {
+      const res = await fetch(url, { headers, signal: AbortSignal.timeout(8000) });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const body = Buffer.from(await res.arrayBuffer());
+      validateBody(body, 'image', url);
+      const destPath = destBasePath + detectImageExt(body);
+      commitFile(destPath, body);
+      return destPath;
+    } catch (err) {
+      errors.push(`直连 ${new URL(url).host}: ${err.message}`);
+    }
+  }
+  throw new CliError('DOWNLOAD_IMAGE_FAILED', `图片下载失败（${errors.join('；')}）`, { url: urls[0] });
+}
+
+async function downloadImageList(context, detail, outDir, prefix) {
+  fs.mkdirSync(outDir, { recursive: true });
+  const lists = detail.media.imageUrlLists?.length
+    ? detail.media.imageUrlLists
+    : detail.media.images;
+  const saved = [];
+  for (let i = 0; i < lists.length; i++) {
+    const base = path.join(outDir, `${prefix}-${String(i + 1).padStart(2, '0')}`);
+    saved.push(await downloadImage(context, lists[i], base));
+  }
+  return saved;
 }
 
 async function fetchSubtitleTexts(context, captionTracks) {
@@ -70,15 +176,9 @@ export async function downloadVideo(input, { out, ...pageOpts } = {}) {
   return withPage(pageOpts, async (page, context) => {
     const { awemeId, detail } = await openAndExtractVideoDetail(page, input);
 
-    if (detail.isImagePost && detail.media.images.length > 0 && !detail.media.playUrl) {
+    if (isImagePostMedia(detail)) {
       const outDir = out ? path.resolve(out) : path.join(PATHS.downloadsDir, awemeId);
-      fs.mkdirSync(outDir, { recursive: true });
-      const savedImages = [];
-      for (let i = 0; i < detail.media.images.length; i++) {
-        const imgPath = path.join(outDir, `image-${String(i + 1).padStart(2, '0')}.jpg`);
-        await fetchStreamWithContext(context, detail.media.images[i], imgPath);
-        savedImages.push(imgPath);
-      }
+      const savedImages = await downloadImageList(context, detail, outDir, 'image');
       return {
         awemeId,
         type: 'images',
@@ -99,7 +199,7 @@ export async function downloadVideo(input, { out, ...pageOpts } = {}) {
       ? path.resolve(out)
       : path.join(PATHS.downloadsDir, `${awemeId}.mp4`);
 
-    const sizeBytes = await fetchStreamWithContext(context, detail.media.playUrl, outPath);
+    const sizeBytes = await fetchStreamWithContext(context, detail.media.playUrl, outPath, { expectedType: 'video' });
 
     return {
       awemeId,
@@ -127,13 +227,8 @@ export async function watchVideo(input, { outDir, frames = 6, ...pageOpts } = {}
     const subtitles = await fetchSubtitleTexts(context, detail.media.captionTracks);
 
     // 图文作品直接保存全套图片供多模态阅读
-    if (detail.isImagePost && detail.media.images.length > 0 && !detail.media.playUrl) {
-      const imagePaths = [];
-      for (let i = 0; i < detail.media.images.length; i++) {
-        const imgPath = path.join(workDir, `slide-${String(i + 1).padStart(2, '0')}.jpg`);
-        await fetchStreamWithContext(context, detail.media.images[i], imgPath);
-        imagePaths.push(imgPath);
-      }
+    if (isImagePostMedia(detail)) {
+      const imagePaths = await downloadImageList(context, detail, workDir, 'slide');
       return {
         awemeId,
         type: 'images',
@@ -154,7 +249,7 @@ export async function watchVideo(input, { outDir, frames = 6, ...pageOpts } = {}
       if (!detail.media.playUrl) {
         throw new CliError('MEDIA_URL_NOT_FOUND', `未能提取到作品 ${awemeId} 的视频流地址`);
       }
-      await fetchStreamWithContext(context, detail.media.playUrl, videoPath);
+      await fetchStreamWithContext(context, detail.media.playUrl, videoPath, { expectedType: 'video' });
     }
 
     const framePaths = [];

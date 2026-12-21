@@ -287,7 +287,24 @@ export async function withPage(options, fn) {
 
 export async function gotoTargetVideo(page, input) {
   const target = parseTarget(input);
-  await page.goto(target.url, { waitUntil: 'domcontentloaded', timeout: 30000 });
+  // v.douyin.com 短链偶发空响应（ERR_EMPTY_RESPONSE），重试一次再放弃；
+  // 短链会先跳 iesdouyin 分享页、再跳 douyin.com/video|note/<id>，
+  // 最终 URL 里带作品 ID 和类型（图文是 note，视频是 video）。
+  let lastError = null;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      await page.goto(target.url, { waitUntil: 'domcontentloaded', timeout: 30000 });
+      lastError = null;
+      break;
+    } catch (err) {
+      lastError = err;
+      if (extractAwemeId(page.url())) break; // 已经跳到作品页，导航超时不算失败
+      await page.waitForTimeout(1200);
+    }
+  }
+  if (lastError && !extractAwemeId(page.url()) && !target.awemeId) {
+    throw lastError;
+  }
   await page.waitForTimeout(1500);
   await checkCaptcha(page);
   const finalUrl = page.url();
@@ -295,5 +312,10 @@ export async function gotoTargetVideo(page, input) {
   if (!awemeId) {
     throw new CliError('VIDEO_ID_NOT_FOUND', `跳转后未能解析到作品 aweme_id: ${finalUrl}`);
   }
-  return { awemeId, finalUrl };
+  const kind = finalUrl.includes(`/note/${awemeId}`)
+    ? 'note'
+    : finalUrl.includes(`/video/${awemeId}`)
+      ? 'video'
+      : target.kind;
+  return { awemeId, finalUrl, kind };
 }

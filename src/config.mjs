@@ -62,12 +62,19 @@ export function parseTarget(input) {
   const raw = String(input).trim();
   const awemeId = extractAwemeId(raw);
   if (awemeId) {
-    return { awemeId, url: `https://www.douyin.com/video/${awemeId}` };
+    // 图文作品是 /note/，视频是 /video/；只给裸 ID 时类型未知，先按 video 打开，
+    // 详情抽不到时 read.mjs 会走图文分享页兜底。
+    const kind = /\/note\/\d{15,22}/.test(raw)
+      ? 'note'
+      : /\/video\/\d{15,22}/.test(raw)
+        ? 'video'
+        : null;
+    return { awemeId, kind, url: `https://www.douyin.com/${kind || 'video'}/${awemeId}` };
   }
   const urlMatch = raw.match(/https?:\/\/[A-Za-z0-9\-._~:/?#[\]@!$&'()*+,;=%]+/i);
   if (urlMatch) {
     const cleanUrl = urlMatch[0].replace(/[.,;:!?)'"\]]+$/, '');
-    return { awemeId: extractAwemeId(cleanUrl), url: cleanUrl };
+    return { awemeId: extractAwemeId(cleanUrl), kind: null, url: cleanUrl };
   }
   throw new Error(`无法从输入中识别抖音链接或作品 ID: ${raw}`);
 }

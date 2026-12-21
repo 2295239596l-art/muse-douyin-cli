@@ -50,19 +50,21 @@ export function normalizeAweme(item) {
   const awemeId = String(item.aweme_id || item.awemeId || '');
   if (!awemeId) return null;
   const sub = extractSubtitlesAndOcr(item);
-  const images = Array.isArray(item.images)
+  const imageUrlLists = Array.isArray(item.images)
     ? item.images
-        .map((img) => img?.url_list?.[0])
-        .filter(Boolean)
+        .map((img) => (Array.isArray(img?.url_list) ? img.url_list.filter(Boolean) : []))
+        .filter((list) => list.length > 0)
     : [];
+  const images = imageUrlLists.map((list) => list[0]);
 
+  const isImagePost = images.length > 0 || item.aweme_type === 2;
   return {
     awemeId,
     desc: item.desc || '',
     createTime: item.create_time ? new Date(item.create_time * 1000).toISOString() : null,
     durationMs: item.video?.duration || item.duration || 0,
-    isImagePost: images.length > 0,
-    url: `https://www.douyin.com/video/${awemeId}`,
+    isImagePost,
+    url: `https://www.douyin.com/${isImagePost ? 'note' : 'video'}/${awemeId}`,
     viewerState: {
       liked: item.user_digged === 1,
       collected: item.collect_stat === 1,
@@ -87,6 +89,7 @@ export function normalizeAweme(item) {
         '',
       playUrl: pickNoWatermarkUrl(item.video),
       images,
+      imageUrlLists,
       musicTitle: item.music?.title || '',
       musicUrl: item.music?.play_url?.url_list?.[0] || '',
       ocrContent: sub.ocrContent,
@@ -337,6 +340,73 @@ export async function searchVideos(keyword, { limit = 10, sort = 'general', ...p
   });
 }
 
+const MOBILE_UA =
+  'Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Mobile Safari/537.36';
+
+// 图文作品在桌面网页端是空白壳页，detail 接口也不返回；但移动端分享页
+// iesdouyin.com/share/note/<id>/ 是 SSR，window._ROUTER_DATA 里有完整
+// 作品数据（标题/作者/图片列表/统计）。桌面 UA 打开分享页会被重定向回
+// 空白壳，所以临时用 CDP 把 UA 换成移动端，抽完再恢复。
+export async function extractFromSharePage(page, awemeId, kind = 'note') {
+  // 用新开的页面抽：复用已打开桌面作品页的 page 时，UA 覆盖不生效，
+  // 分享页会拿到空白壳（2026-12-21 实测）。
+  const sharePage = await page.context().newPage().catch(() => page);
+  let cdp = null;
+  try {
+    cdp = await sharePage.context().newCDPSession(sharePage);
+    await cdp.send('Network.setUserAgentOverride', { userAgent: MOBILE_UA });
+  } catch {
+    cdp = null;
+  }
+  try {
+    await sharePage
+      .goto(`https://www.iesdouyin.com/share/${kind}/${awemeId}/`, {
+        waitUntil: 'commit',
+        timeout: 30000,
+      })
+      .catch(() => {});
+    // 分享页是流式 SSR，_ROUTER_DATA 在文档末尾；走代理时整页要 30 秒以上
+    // 才流完，轮询窗口给足 60 秒（2026-12-21 实测 15 秒不够）。
+    const deadline = Date.now() + 60000;
+    while (Date.now() < deadline) {
+      const item = await sharePage
+        .evaluate((id) => {
+          const loader = window._ROUTER_DATA?.loaderData || {};
+          for (const pageData of Object.values(loader)) {
+            const list = pageData?.videoInfoRes?.item_list;
+            if (Array.isArray(list)) {
+              const hit = list.find((it) => String(it?.aweme_id) === String(id));
+              if (hit) return hit;
+            }
+          }
+          return null;
+        }, awemeId)
+        .catch(() => null);
+      if (item) return item;
+      await sharePage.waitForTimeout(600);
+    }
+    return null;
+  } finally {
+    if (cdp) {
+      await cdp
+        .send('Network.setUserAgentOverride', { userAgent: '' })
+        .catch(() => {});
+      await cdp.detach().catch(() => {});
+    }
+    if (sharePage !== page) await sharePage.close().catch(() => {});
+  }
+}
+
+function isUsableDetail(detail) {
+  if (!detail) return false;
+  return Boolean(
+    detail.desc ||
+      detail.author?.nickname ||
+      detail.media?.playUrl ||
+      detail.media?.images?.length
+  );
+}
+
 export async function openAndExtractVideoDetail(page, input) {
   let detailRaw = null;
 
@@ -352,7 +422,7 @@ export async function openAndExtractVideoDetail(page, input) {
   page.on('response', onResponse);
 
   try {
-    const { awemeId, finalUrl } = await gotoTargetVideo(page, input);
+    const { awemeId, finalUrl, kind } = await gotoTargetVideo(page, input);
     if (!finalUrl.includes(`/video/${awemeId}`) && !finalUrl.includes(`/note/${awemeId}`)) {
       await page.goto(`https://www.douyin.com/video/${awemeId}`, {
         waitUntil: 'domcontentloaded',
@@ -367,8 +437,20 @@ export async function openAndExtractVideoDetail(page, input) {
     await checkCaptcha(page);
     await closeLoginPopupIfPresent(page);
 
-    if (detailRaw) {
+    if (detailRaw && isUsableDetail(normalizeAweme(detailRaw))) {
       return { awemeId, detail: normalizeAweme(detailRaw), raw: detailRaw };
+    }
+
+    // 图文作品（或 detail 接口给了空壳）走移动端分享页 SSR 兜底。
+    // 类型未知（裸 ID）时先试 note，再试 video。
+    const shareKinds = kind === 'video' ? ['video', 'note'] : ['note', 'video'];
+    for (const shareKind of shareKinds) {
+      const shareRaw = await extractFromSharePage(page, awemeId, shareKind);
+      if (shareRaw && isUsableDetail(normalizeAweme(shareRaw))) {
+        return { awemeId, detail: normalizeAweme(shareRaw), raw: shareRaw };
+      }
+      // 不 break：裸 ID 打开的是 /video/ 地址、类型判断可能错，
+      // 第一种分享页抽不到时再试另一种（只在失败时多花时间）
     }
 
     // SSR / DOM 兜底提取（含 <video> 当前真实 src）
